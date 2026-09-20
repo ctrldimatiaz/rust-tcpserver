@@ -31,11 +31,37 @@ You should have the server running before running the client as follows:
 cargo run -p server
 cargo run -p client
 ```
+
+## Client usage
+
+The client is configured via CLI flags (not environment variables), so it can be
+driven as a one-off command or a load-generation run:
+
+```shell
+cargo run -p client -- --connections 100 --requests 50 --command-mix "get:60;set:40"
+```
+
+`--requests` is a **per-connection** count: the example above opens 100 connections
+and sends 50 requests on *each* one (5000 total), not 50 requests shared across all
+of them.
+
+| Flag               | Default       | Description                                                        |
+|--------------------|---------------|----------------------------------------------------------------------|
+| `--ip`              | `127.0.0.1`   | Server IP to connect to                                              |
+| `--port`            | `6379`        | Server port to connect to                                            |
+| `--connections`     | `1`           | Number of concurrent connections                                     |
+| `--requests`        | `1`           | Requests to send per connection (mutually exclusive with `--duration-secs`) |
+| `--duration-secs`   | unset         | Run each connection for this many seconds instead of a fixed request count |
+| `--command-mix`     | `get:100`     | Weighted command mix, e.g. `"get:60;set:40"`                         |
+
+Run `cargo run -p client -- --help` for the same reference on the command line.
+
 ## Environment variables
 
 `RUST_LOG`<br/>
 `IP`<br/>
 `PORT`
+`STORAGE`
 
 `RUST_LOG` defaults to info.<br/>
 
@@ -47,5 +73,6 @@ info (Level 3)<br/>
 debug (Level 4)<br/>
 trace (Level 5)
 
-`IP` used across server and client packages<br/>
-`PORT` used across server and client packages
+`IP` used by the server (the client takes `--ip` as a CLI flag instead)<br/>
+`PORT` used by the server (the client takes `--port` as a CLI flag instead)
+`STORAGE` json file to store the data

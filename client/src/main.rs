@@ -1,12 +1,26 @@
-use std::env;
+use std::sync::Arc;
+use std::time::Instant;
 
 use dotenv::dotenv;
 use env_logger::Env;
-use log::info;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-};
+use log::{error, info};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+mod config;
+mod rng;
+
+use config::{Config, RunMode};
+use rng::{CommandKind, SimpleRng, WeightedCommands};
+
+// Size of the synthetic keyspace requests are drawn from, so GET/DELETE have a
+// reasonable chance of hitting keys a SET already wrote.
+const KEY_SPACE: u32 = 1000;
+
+#[derive(Default)]
+struct ConnectionStats {
+    requests_sent: u64,
+}
 
 #[tokio::main]
 async fn main() {
@@ -17,30 +31,111 @@ async fn main() {
 
     env_logger::init_from_env(env);
 
-    let ip = env::var("IP").unwrap();
+    let config = Arc::new(Config::from_args());
+    let weighted = Arc::new(WeightedCommands::new(config.commands.clone()));
 
-    let port: u16 = env::var("PORT")
-        .unwrap()
-        .parse()
-        .expect("PORT must be a valid number");
+    match config.run_mode {
+        RunMode::Requests(n) => info!(
+            "Starting load run: {} connection(s) x {} request(s) each against {}:{}",
+            config.connections, n, config.ip, config.port
+        ),
+        RunMode::Duration(d) => info!(
+            "Starting load run: {} connection(s) against {}:{} for {:?}",
+            config.connections, config.ip, config.port, d
+        ),
+    }
 
-    let mut connector = TcpStream::connect(format!("{}:{}", ip, port))
-        .await
-        .unwrap();
+    let deadline = match config.run_mode {
+        RunMode::Duration(duration) => Some(Instant::now() + duration),
+        RunMode::Requests(_) => None,
+    };
 
-    let message = String::from("GET test");
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(config.connections);
 
-    let _result = connector
-        .write(format!("{message}\n").as_bytes())
-        .await
-        .unwrap();
+    for id in 0..config.connections {
+        let config = Arc::clone(&config);
+        let weighted = Arc::clone(&weighted);
 
-    let mut reader = BufReader::new(&mut connector);
-    let mut line = String::new();
+        handles.push(tokio::spawn(async move {
+            run_connection(id, config, weighted, deadline).await
+        }));
+    }
 
-    // Read a single line
-    reader.read_line(&mut line).await.unwrap();
-    println!("Received: {}", line.trim());
+    let mut total_sent = 0u64;
 
-    info!("Sent {} and got {}", message, line);
+    for (id, handle) in handles.into_iter().enumerate() {
+        match handle.await {
+            Ok(Ok(stats)) => total_sent += stats.requests_sent,
+            Ok(Err(e)) => error!("Connection {id} failed: {e}"),
+            Err(e) => error!("Connection {id} task panicked: {e}"),
+        }
+    }
+
+    info!(
+        "Finished: {} request(s) sent across {} connection(s) in {:.2?}",
+        total_sent,
+        config.connections,
+        start.elapsed()
+    );
+}
+
+// Opens one persistent connection and keeps sending requests over it, according to the
+// configured command weights, until this connection's own request count or the shared
+// deadline is reached. `--requests` is a per-connection count, so `--connections 100
+// --requests 50` sends 50 requests on each of the 100 connections (5000 total), not 50
+// requests shared across all of them.
+async fn run_connection(
+    id: usize,
+    config: Arc<Config>,
+    weighted: Arc<WeightedCommands>,
+    deadline: Option<Instant>,
+) -> Result<ConnectionStats, std::io::Error> {
+    let stream = TcpStream::connect(format!("{}:{}", config.ip, config.port)).await?;
+    let mut connection = BufReader::new(stream);
+    let mut rng = SimpleRng::seeded(id as u64);
+    let mut response = String::new();
+    let mut stats = ConnectionStats::default();
+
+    loop {
+        match config.run_mode {
+            RunMode::Requests(target) => {
+                if stats.requests_sent >= target {
+                    break;
+                }
+            }
+            RunMode::Duration(_) => {
+                if Instant::now() >= deadline.expect("duration run mode always has a deadline") {
+                    break;
+                }
+            }
+        }
+
+        let command = weighted.pick(&mut rng);
+        let key = rng.gen_range(KEY_SPACE);
+
+        let line = match command {
+            CommandKind::Get => format!("GET key{key}"),
+            CommandKind::Set => format!("SET key{key} value{key}"),
+            CommandKind::Delete => format!("DELETE key{key}"),
+        };
+
+        connection.write_all(format!("{line}\n").as_bytes()).await?;
+
+        response.clear();
+        let bytes_read = connection.read_line(&mut response).await?;
+
+        // Server closed the connection
+        if bytes_read == 0 {
+            info!(
+                "Connection {id} closed by server after {} request(s)",
+                stats.requests_sent
+            );
+            break;
+        }
+
+        stats.requests_sent += 1;
+    }
+
+    Ok(stats)
 }
