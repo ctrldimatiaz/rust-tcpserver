@@ -34,42 +34,59 @@ impl ConnectionHandler {
         Self { store }
     }
 
-    // Responsible for reading, parsing and processing the incoming command
+    // Responsible for reading, parsing and processing commands for the lifetime of the
+    // connection: keeps the socket open across multiple commands until the client closes
+    // it or an I/O error occurs, instead of stopping after the first one.
     pub async fn handle(&self, mut socket: TcpStream) -> Result<(), HandlerError> {
-        // Read incoming message
-
         let mut buf_reader = BufReader::new(&mut socket);
 
-        let mut message = String::new();
-        let _read_result = buf_reader.read_line(&mut message).await.unwrap();
+        loop {
+            let mut message = String::new();
 
-        // Parse the command and stop in case of error
+            let bytes_read = match buf_reader.read_line(&mut message).await {
+                Ok(n) => n,
+                Err(e) => {
+                    error!("Got error reading from socket: {}", e);
+                    return Err(HandlerError::InvalidCommand);
+                }
+            };
 
-        let command = parse_command(message.as_str());
+            // Client closed the connection
+            if bytes_read == 0 {
+                return Ok(());
+            }
 
-        if let Err(e) = command {
-            let error_message = format!("Got error parsing command: {}", e);
+            let command = match parse_command(message.as_str()) {
+                Ok(c) => c,
+                Err(e) => {
+                    let error_message = format!("Got error parsing command: {}", e);
 
-            error!("{error_message}");
+                    error!("{error_message}");
 
-            let writeresult = socket.write_all(error_message.as_bytes()).await;
+                    // Terminated with `\n`: the client reads responses with `read_line`.
+                    if let Err(ew) = buf_reader
+                        .write_all(format!("{error_message}\n").as_bytes())
+                        .await
+                    {
+                        error!("Got error writing back the result: {}", ew);
+                        return Err(HandlerError::InvalidCommand);
+                    }
 
-            if let Err(ew) = writeresult {
-                error!("Got error writing back the result: {}", ew);
+                    continue;
+                }
+            };
+
+            info!("Read result {}", message);
+
+            // Process the command and store it
+            let mut store = self.store.lock().await;
+
+            let response = store.execute(command).await;
+
+            if let Err(e) = buf_reader.write_all(&response.as_bytes()).await {
+                error!("Got error writing back the result: {}", e);
                 return Err(HandlerError::InvalidCommand);
             }
-            return Err(HandlerError::InvalidCommand);
         }
-
-        info!("Read result {}", message);
-
-        // Process the command and store it
-        let mut store = self.store.lock().await;
-
-        let response = store.execute(command.unwrap()).await;
-
-        socket.write_all(response.as_bytes()).await.unwrap();
-
-        Ok(())
     }
 }
