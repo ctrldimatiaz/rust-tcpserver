@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use kv_protocol::parse_command;
@@ -7,6 +8,21 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::storage::store::Store;
+
+#[derive(Debug)]
+pub enum HandlerError {
+    InvalidCommand,
+}
+
+impl fmt::Display for HandlerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCommand => write!(f, "Invalid command"),
+        }
+    }
+}
+
+impl std::error::Error for HandlerError {}
 
 pub struct ConnectionHandler {
     store: Arc<Mutex<Store>>,
@@ -19,7 +35,7 @@ impl ConnectionHandler {
     }
 
     // Responsible for reading, parsing and processing the incoming command
-    pub async fn handle(&self, mut socket: TcpStream) -> Result<(), ()> {
+    pub async fn handle(&self, mut socket: TcpStream) -> Result<(), HandlerError> {
         // Read incoming message
 
         let mut buf_reader = BufReader::new(&mut socket);
@@ -40,9 +56,9 @@ impl ConnectionHandler {
 
             if let Err(ew) = writeresult {
                 error!("Got error writing back the result: {}", ew);
-                return Err(());
+                return Err(HandlerError::InvalidCommand);
             }
-            return Err(());
+            return Err(HandlerError::InvalidCommand);
         }
 
         info!("Read result {}", message);
