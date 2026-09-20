@@ -1,3 +1,4 @@
+#[derive(Debug, PartialEq)]
 // Available commands across the protocol
 pub enum Command {
     Get(String),
