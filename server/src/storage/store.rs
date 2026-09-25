@@ -37,14 +37,14 @@ impl Store {
     // Set the value parameter on the key parameter
     async fn set(&mut self, key: &str, value: &str) -> Response {
         self.data.insert(key.to_string(), value.to_string());
-        Store::update_storage(self).await;
+        self.update_storage().await;
         Response::Ok
     }
 
     // Delete the stored key parameter
     async fn delete(&mut self, key: &str) -> Response {
         self.data.remove(key);
-        Store::update_storage(self).await;
+        self.update_storage().await;
         Response::Ok
     }
 
@@ -57,9 +57,9 @@ impl Store {
     // Facade for processing each command
     pub async fn execute(&mut self, command: Command) -> Response {
         match command {
-            Command::Get(key) => Store::get(self, &key),
-            Command::Delete(key) => Store::delete(self, &key).await,
-            Command::Set(key, value) => Store::set(self, &key, &value).await,
+            Command::Get(key) => self.get(&key),
+            Command::Delete(key) => self.delete(&key).await,
+            Command::Set(key, value) => self.set(&key, &value).await,
         }
     }
 }

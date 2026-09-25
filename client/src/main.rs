@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use dotenv::dotenv;
 use env_logger::Env;
+use kv_protocol::MAX_MESSAGE_SIZE;
 use log::{error, info};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 mod config;
@@ -12,6 +13,8 @@ mod rng;
 
 use config::{Config, RunMode};
 use rng::{CommandKind, SimpleRng, WeightedCommands};
+use tokio_stream::StreamExt;
+use tokio_util::codec::{FramedRead, LinesCodec};
 
 // Size of the synthetic keyspace requests are drawn from, so GET/DELETE have a
 // reasonable chance of hitting keys a SET already wrote.
@@ -92,12 +95,14 @@ async fn run_connection(
     deadline: Option<Instant>,
 ) -> Result<ConnectionStats, std::io::Error> {
     let stream = TcpStream::connect(format!("{}:{}", config.ip, config.port)).await?;
-    let mut connection = BufReader::new(stream);
+    let (rd, mut wr) = stream.into_split();
+    let mut lines = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_MESSAGE_SIZE));
+
     let mut rng = SimpleRng::seeded(id as u64);
-    let mut response = String::new();
     let mut stats = ConnectionStats::default();
 
     loop {
+        //choose between requests or duration mode
         match config.run_mode {
             RunMode::Requests(target) => {
                 if stats.requests_sent >= target {
@@ -114,25 +119,24 @@ async fn run_connection(
         let command = weighted.pick(&mut rng);
         let key = rng.gen_range(KEY_SPACE);
 
-        let line = match command {
-            CommandKind::Get => format!("GET key{key}"),
-            CommandKind::Set => format!("SET key{key} value{key}"),
-            CommandKind::Delete => format!("DELETE key{key}"),
+        let command = match command {
+            CommandKind::Get => format!("GET key{key}\n"),
+            CommandKind::Set => format!("SET key{key} value{key}\n"),
+            CommandKind::Delete => format!("DELETE key{key}\n"),
         };
+        // Write directly — no channel needed
+        wr.write_all(command.as_bytes()).await?;
+        wr.flush().await?;
 
-        connection.write_all(format!("{line}\n").as_bytes()).await?;
-
-        response.clear();
-        let bytes_read = connection.read_line(&mut response).await?;
-
-        // Server closed the connection
-        if bytes_read == 0 {
-            info!(
-                "Connection {id} closed by server after {} request(s)",
-                stats.requests_sent
-            );
-            break;
-        }
+        // Read the response
+        match lines.next().await {
+            Some(Ok(line)) => println!("Received: {}", line),
+            Some(Err(e)) => {
+                error!("Connection {id} error: {}", e);
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+            None => break,
+        };
 
         stats.requests_sent += 1;
     }

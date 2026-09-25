@@ -29,8 +29,7 @@ sessions — keep it updated as the project evolves.
 
 ## Tech stack & conventions
 - Rust edition: 2026
-- Async runtime: tokio (confirm version, and which features are enabled —
-  `io`, `net`)
+- Async runtime: tokio 1.53.1 (`io`, `net`)
 - Error handling: log
 - Logging: log+env_logger
 - Style: run `cargo fmt` before considering any task done; no `unwrap()`/
@@ -43,7 +42,6 @@ sessions — keep it updated as the project evolves.
 - Command: GET, SET, DEL
 - Wire format: UTF-8
 - Max message size / framing approach: No size limit. Reads until encountering \n
-
 - All the protocol are parsed with lib protocol parse_commands function at parser.rs  
 
 ## Current state

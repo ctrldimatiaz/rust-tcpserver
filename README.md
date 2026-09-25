@@ -6,6 +6,8 @@ The purpose of the TCP Server is to perform key-value pairs storage while proces
 
 ## Architecture
 
+A Cargo workspace containing an async TCP server implementing a Redis-like key-value protocol, the client to connect to the server and the common protocol used structures.
+
 `/client` - Here will sit the client responsible for openning connection and sending the requested commands.
 
 `/server` - Here will sit the server responsible for listening in an address, receiving the commands and processing it. <br/>

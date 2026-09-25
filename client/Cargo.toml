@@ -10,3 +10,6 @@ env_logger = { workspace = true }
 dotenv = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio-util = { workspace = true }
+tokio-stream = { workspace = true }
+kv_protocol = { workspace = true }

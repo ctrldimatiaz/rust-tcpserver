@@ -15,17 +15,11 @@ pub enum Response {
 }
 
 impl Response {
-    // Terminated with `\n`: the wire format is newline-delimited, and callers on both
-    // ends read a full response with `read_line`.
-    pub fn as_bytes(&self) -> Vec<u8> {
-        let text = match self {
-            Response::Value(v) => v.as_str(),
-            Response::Ok => "OK",
-            Response::NotFound => "NOT FOUND",
-        };
-
-        let mut bytes = text.as_bytes().to_vec();
-        bytes.push(b'\n');
-        bytes
+    pub fn as_string(&self) -> String {
+        match self {
+            Response::Value(v) => format!("Value: {}", v),
+            Response::Ok => String::from("OK"),
+            Response::NotFound => String::from("NOT FOUND"),
+        }
     }
 }

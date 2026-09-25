@@ -28,9 +28,9 @@ impl KvListener {
 
         let listener = TcpListener::bind(format!("{}:{}", ip, port)).await.unwrap();
 
-        loop {
-            info!("Accepting incoming connections at {}:{}", ip, port);
+        info!("Accepting incoming connections at {}:{}", ip, port);
 
+        loop {
             let (socket, _) = listener.accept().await.unwrap();
 
             let handler = ConnectionHandler::new(Arc::clone(&self.store));
