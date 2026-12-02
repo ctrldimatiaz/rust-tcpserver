@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use dotenv::dotenv;
 use env_logger::Env;
+use hdrhistogram::Histogram;
 use kv_protocol::MAX_MESSAGE_SIZE;
-use log::{error, info};
+use log::{debug, error, info};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -20,9 +21,24 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 // reasonable chance of hitting keys a SET already wrote.
 const KEY_SPACE: u32 = 1000;
 
-#[derive(Default)]
+fn new_hist() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, 60_000_000, 3).unwrap() // 1 µs .. 60 s
+}
+
 struct ConnectionStats {
     requests_sent: u64,
+    pub errors: u64,
+    pub latency: [Histogram<u64>; 3], // indexed by CommandKind as usize
+}
+
+impl ConnectionStats {
+    fn new() -> Self {
+        Self {
+            requests_sent: 0,
+            errors: 0,
+            latency: std::array::from_fn(|_| new_hist()),
+        }
+    }
 }
 
 #[tokio::main]
@@ -65,16 +81,42 @@ async fn main() {
         }));
     }
 
+    let mut total: [Histogram<u64>; 3] = std::array::from_fn(|_| new_hist());
     let mut total_sent = 0u64;
 
     for (id, handle) in handles.into_iter().enumerate() {
         match handle.await {
-            Ok(Ok(stats)) => total_sent += stats.requests_sent,
+            Ok(Ok(stats)) => {
+                total_sent += stats.requests_sent;
+                for (t, h) in total.iter_mut().zip(&stats.latency) {
+                    t.add(h).unwrap();
+                }
+            }
             Ok(Err(e)) => error!("Connection {id} failed: {e}"),
             Err(e) => error!("Connection {id} task panicked: {e}"),
         }
     }
+    let secs = start.elapsed().as_secs_f64();
 
+    println!(
+        "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}",
+        "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs"
+    );
+    for (name, h) in ["GET", "SET", "DELETE"].iter().zip(&total) {
+        if h.len() == 0 {
+            continue;
+        }
+        println!(
+            "{:<8}{:>10}{:>12.0}{:>10}{:>10}{:>10}{:>10}",
+            name,
+            h.len(),
+            h.len() as f64 / secs,
+            h.value_at_quantile(0.50),
+            h.value_at_quantile(0.99),
+            h.value_at_quantile(0.999),
+            h.max()
+        );
+    }
     info!(
         "Finished: {} request(s) sent across {} connection(s) in {:.2?}",
         total_sent,
@@ -99,7 +141,9 @@ async fn run_connection(
     let mut lines = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_MESSAGE_SIZE));
 
     let mut rng = SimpleRng::seeded(id as u64);
-    let mut stats = ConnectionStats::default();
+    let mut stats = ConnectionStats::new();
+
+    let warmup_end = Instant::now() + config.warmup;
 
     loop {
         //choose between requests or duration mode
@@ -119,24 +163,32 @@ async fn run_connection(
         let command = weighted.pick(&mut rng);
         let key = rng.gen_range(KEY_SPACE);
 
-        let command = match command {
+        let raw_command = match command {
             CommandKind::Get => format!("GET key{key}\n"),
             CommandKind::Set => format!("SET key{key} value{key}\n"),
             CommandKind::Delete => format!("DELETE key{key}\n"),
         };
         // Write directly — no channel needed
-        wr.write_all(command.as_bytes()).await?;
+        let t0 = Instant::now();
+
+        wr.write_all(raw_command.as_bytes()).await?;
         wr.flush().await?;
 
         // Read the response
         match lines.next().await {
-            Some(Ok(line)) => println!("Received: {}", line),
+            Some(Ok(line)) => debug!("Received: {}", line),
             Some(Err(e)) => {
                 error!("Connection {id} error: {}", e);
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
             }
             None => break,
         };
+
+        if t0 >= warmup_end {
+            // NEW: skip warmup samples
+            let us = t0.elapsed().as_micros().max(1) as u64;
+            stats.latency[command as usize].saturating_record(us);
+        }
 
         stats.requests_sent += 1;
     }

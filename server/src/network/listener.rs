@@ -1,6 +1,6 @@
 use std::{env, sync::Arc};
 
-use log::{error, info};
+use log::{debug, error};
 use tokio::net::TcpListener;
 
 use crate::{network::handler::ConnectionHandler, storage::store::Store};
@@ -28,7 +28,7 @@ impl KvListener {
 
         let listener = TcpListener::bind(format!("{}:{}", ip, port)).await.unwrap();
 
-        info!("Accepting incoming connections at {}:{}", ip, port);
+        debug!("Accepting incoming connections at {}:{}", ip, port);
 
         loop {
             let (socket, _) = listener.accept().await.unwrap();

@@ -16,6 +16,7 @@ pub struct Config {
     pub connections: usize,
     pub run_mode: RunMode,
     pub commands: Vec<(CommandKind, u32)>,
+    pub warmup: Duration,
 }
 
 impl Config {
@@ -34,6 +35,7 @@ impl Config {
         let mut requests: Option<u64> = None;
         let mut duration_secs: Option<u64> = None;
         let mut command_mix = "get:100".to_string();
+        let mut warmup = Duration::from_secs(2);
 
         let mut args = args;
 
@@ -47,6 +49,9 @@ impl Config {
                     duration_secs = Some(parse_value(&flag, next_value(&flag, &mut args)))
                 }
                 "--command-mix" => command_mix = next_value(&flag, &mut args),
+                "--warmup" => {
+                    warmup = Duration::from_secs(parse_value(&flag, next_value(&flag, &mut args)))
+                }
                 "-h" | "--help" => {
                     print_help();
                     std::process::exit(0);
@@ -74,6 +79,7 @@ impl Config {
             connections,
             run_mode,
             commands,
+            warmup,
         }
     }
 }

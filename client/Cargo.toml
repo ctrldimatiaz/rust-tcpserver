@@ -13,3 +13,4 @@ serde_json = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }
 kv_protocol = { workspace = true }
+hdrhistogram = "7.6.0"
