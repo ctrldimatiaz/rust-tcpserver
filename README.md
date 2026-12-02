@@ -54,6 +54,7 @@ of them.
 | `--connections`     | `1`           | Number of concurrent connections                                     |
 | `--requests`        | `1`           | Requests to send per connection (mutually exclusive with `--duration-secs`) |
 | `--duration-secs`   | unset         | Run each connection for this many seconds instead of a fixed request count |
+| `--warmup`          | `2`           | Warmup of benchamrk in seconds to get requests under load                         |
 | `--command-mix`     | `get:100`     | Weighted command mix, e.g. `"get:60;set:40"`                         |
 
 Run `cargo run -p client -- --help` for the same reference on the command line.
