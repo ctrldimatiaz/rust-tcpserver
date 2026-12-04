@@ -1,11 +1,13 @@
-use std::sync::Arc;
+use std::path::Path;
 use std::time::Instant;
+use std::{sync::Arc, time::Duration};
 
 use dotenv::dotenv;
 use env_logger::Env;
 use hdrhistogram::Histogram;
 use kv_protocol::MAX_MESSAGE_SIZE;
 use log::{debug, error, info};
+use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -83,6 +85,7 @@ async fn main() {
 
     let mut total: [Histogram<u64>; 3] = std::array::from_fn(|_| new_hist());
     let mut total_sent = 0u64;
+    let mut errors = 0;
 
     for (id, handle) in handles.into_iter().enumerate() {
         match handle.await {
@@ -92,36 +95,25 @@ async fn main() {
                     t.add(h).unwrap();
                 }
             }
-            Ok(Err(e)) => error!("Connection {id} failed: {e}"),
-            Err(e) => error!("Connection {id} task panicked: {e}"),
+            Ok(Err(e)) => {
+                errors += 1;
+                error!("Connection {id} failed: {e}")
+            }
+            Err(e) => {
+                errors += 1;
+                error!("Connection {id} task panicked: {e}")
+            }
         }
     }
-    let secs = start.elapsed().as_secs_f64();
 
-    println!(
-        "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}",
-        "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs"
-    );
-    for (name, h) in ["GET", "SET", "DELETE"].iter().zip(&total) {
-        if h.len() == 0 {
-            continue;
-        }
-        println!(
-            "{:<8}{:>10}{:>12.0}{:>10}{:>10}{:>10}{:>10}",
-            name,
-            h.len(),
-            h.len() as f64 / secs,
-            h.value_at_quantile(0.50),
-            h.value_at_quantile(0.99),
-            h.value_at_quantile(0.999),
-            h.max()
-        );
-    }
+    store_benchmarks(start, total, config.benchmark_path.clone()).await;
+
     info!(
-        "Finished: {} request(s) sent across {} connection(s) in {:.2?}",
+        "Finished: {} request(s) sent across {} connection(s) in {:.2?} | {} request(s) with error",
         total_sent,
         config.connections,
-        start.elapsed()
+        start.elapsed(),
+        errors,
     );
 }
 
@@ -184,7 +176,7 @@ async fn run_connection(
             None => break,
         };
 
-        if t0 >= warmup_end {
+        if config.warmup > Duration::from_secs(0) && t0 >= warmup_end {
             // NEW: skip warmup samples
             let us = t0.elapsed().as_micros().max(1) as u64;
             stats.latency[command as usize].saturating_record(us);
@@ -194,4 +186,48 @@ async fn run_connection(
     }
 
     Ok(stats)
+}
+
+// Function that will store the benchmarks in file specified in environment variable
+pub async fn store_benchmarks(start: Instant, total: [Histogram<u64>; 3], benchmark_path: String) {
+    let secs = start.elapsed().as_secs_f64();
+
+    if !Path::new(&benchmark_path).try_exists().unwrap_or(false) {
+        fs::write(
+            &benchmark_path,
+            format!(
+                "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}\n",
+                "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut contents = format!(
+        "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}\n",
+        "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs",
+    );
+
+    for (name, h) in ["GET", "SET", "DELETE"].iter().zip(&total) {
+        if h.is_empty() {
+            continue;
+        }
+
+        contents.push_str(
+            format!(
+                "{:<8}{:>10}{:>12.0}{:>10}{:>10}{:>10}{:>10}\n",
+                name,
+                h.len(),
+                h.len() as f64 / secs,
+                h.value_at_quantile(0.50),
+                h.value_at_quantile(0.99),
+                h.value_at_quantile(0.999),
+                h.max()
+            )
+            .as_str(),
+        );
+    }
+
+    fs::write(benchmark_path, contents).await.unwrap()
 }

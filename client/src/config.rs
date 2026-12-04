@@ -17,6 +17,7 @@ pub struct Config {
     pub run_mode: RunMode,
     pub commands: Vec<(CommandKind, u32)>,
     pub warmup: Duration,
+    pub benchmark_path: String,
 }
 
 impl Config {
@@ -29,13 +30,15 @@ impl Config {
     }
 
     fn parse(args: impl Iterator<Item = String>) -> Self {
-        let mut ip = "127.0.0.1".to_string();
-        let mut port: u16 = 6379;
+        let mut ip = env::var("IP").unwrap();
+        let mut port: u16 = env::var("PORT").unwrap().parse().unwrap();
         let mut connections: usize = 1;
         let mut requests: Option<u64> = None;
         let mut duration_secs: Option<u64> = None;
         let mut command_mix = "get:100".to_string();
-        let mut warmup = Duration::from_secs(2);
+        let mut warmup = Duration::from_secs(0);
+
+        let benchmark_path = env::var("BENCHMARK_FILE_PATH").unwrap();
 
         let mut args = args;
 
@@ -80,6 +83,7 @@ impl Config {
             run_mode,
             commands,
             warmup,
+            benchmark_path,
         }
     }
 }

@@ -65,7 +65,7 @@ Run `cargo run -p client -- --help` for the same reference on the command line.
 `IP`<br/>
 `PORT`
 `STORAGE`
-
+`BENCHMARK_PATH`
 `RUST_LOG` defaults to info.<br/>
 
 Available log levels include:<br/>
@@ -79,3 +79,4 @@ trace (Level 5)
 `IP` used by the server (the client takes `--ip` as a CLI flag instead)<br/>
 `PORT` used by the server (the client takes `--port` as a CLI flag instead)
 `STORAGE` json file to store the data
+`BENCHMARK_PATH` benchmark file path to be saved when client is running the benchmarks
