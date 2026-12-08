@@ -91,6 +91,7 @@ async fn main() {
         match handle.await {
             Ok(Ok(stats)) => {
                 total_sent += stats.requests_sent;
+                errors = stats.errors;
                 for (t, h) in total.iter_mut().zip(&stats.latency) {
                     t.add(h).unwrap();
                 }
@@ -106,7 +107,12 @@ async fn main() {
         }
     }
 
-    store_benchmarks(start, total, config.benchmark_path.clone()).await;
+    let mut contents = format!(
+        "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}\n",
+        "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs",
+    );
+
+    store_benchmarks(start, total, config.benchmark_path.clone(), &mut contents).await;
 
     info!(
         "Finished: {} request(s) sent across {} connection(s) in {:.2?} | {} request(s) with error",
@@ -189,25 +195,22 @@ async fn run_connection(
 }
 
 // Function that will store the benchmarks in file specified in environment variable
-pub async fn store_benchmarks(start: Instant, total: [Histogram<u64>; 3], benchmark_path: String) {
+// Receives the start instant, total histogram per benchmark, benchmark file path and contents to be
+// stored from all benched connections per client run (we could have multiple connection)
+pub async fn store_benchmarks(
+    start: Instant,
+    total: [Histogram<u64>; 3],
+    benchmark_path: String,
+    contents: &mut String,
+) {
     let secs = start.elapsed().as_secs_f64();
 
-    if !Path::new(&benchmark_path).try_exists().unwrap_or(false) {
-        fs::write(
-            &benchmark_path,
-            format!(
-                "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}\n",
-                "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs"
-            ),
-        )
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&benchmark_path)
         .await
         .unwrap();
-    }
-
-    let mut contents = format!(
-        "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}\n",
-        "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs",
-    );
 
     for (name, h) in ["GET", "SET", "DELETE"].iter().zip(&total) {
         if h.is_empty() {
@@ -229,5 +232,5 @@ pub async fn store_benchmarks(start: Instant, total: [Histogram<u64>; 3], benchm
         );
     }
 
-    fs::write(benchmark_path, contents).await.unwrap()
+    file.write_all(contents.as_bytes()).await.unwrap()
 }
