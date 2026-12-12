@@ -1,13 +1,13 @@
-use std::path::Path;
-use std::time::Instant;
-use std::{sync::Arc, time::Duration};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dotenv::dotenv;
 use env_logger::Env;
 use hdrhistogram::Histogram;
 use kv_protocol::MAX_MESSAGE_SIZE;
-use log::{debug, error, info};
-use tokio::fs;
+use log::{debug, error, info, warn};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -23,21 +23,26 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 // reasonable chance of hitting keys a SET already wrote.
 const KEY_SPACE: u32 = 1000;
 
+const OP_NAMES: [&str; 3] = ["GET", "SET", "DELETE"];
+
+const CSV_HEADER: &str = "timestamp_unix,client_build,connections,mode,warmup_s,\
+command_mix,op,count,ops_s,p50_us,p99_us,p999_us,max_us,measured_s,failed_connections";
+
 fn new_hist() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000, 3).unwrap() // 1 µs .. 60 s
 }
 
 struct ConnectionStats {
-    requests_sent: u64,
-    pub errors: u64,
+    measured: u64,
+    warmup: u64,
     pub latency: [Histogram<u64>; 3], // indexed by CommandKind as usize
 }
 
 impl ConnectionStats {
     fn new() -> Self {
         Self {
-            requests_sent: 0,
-            errors: 0,
+            measured: 0,
+            warmup: 0,
             latency: std::array::from_fn(|_| new_hist()),
         }
     }
@@ -72,6 +77,7 @@ async fn main() {
     };
 
     let start = Instant::now();
+    let measure_from = start + config.warmup;
     let mut handles = Vec::with_capacity(config.connections);
 
     for id in 0..config.connections {
@@ -79,47 +85,53 @@ async fn main() {
         let weighted = Arc::clone(&weighted);
 
         handles.push(tokio::spawn(async move {
-            run_connection(id, config, weighted, deadline).await
+            run_connection(id, config, weighted, measure_from, deadline).await
         }));
     }
 
     let mut total: [Histogram<u64>; 3] = std::array::from_fn(|_| new_hist());
-    let mut total_sent = 0u64;
-    let mut errors = 0;
+    let mut measured = 0u64;
+    let mut warmup_reqs = 0u64;
+    let mut failed = 0usize;
 
     for (id, handle) in handles.into_iter().enumerate() {
         match handle.await {
             Ok(Ok(stats)) => {
-                total_sent += stats.requests_sent;
-                errors = stats.errors;
+                measured += stats.measured;
+                warmup_reqs += stats.warmup;
                 for (t, h) in total.iter_mut().zip(&stats.latency) {
                     t.add(h).unwrap();
                 }
             }
             Ok(Err(e)) => {
-                errors += 1;
-                error!("Connection {id} failed: {e}")
+                failed += 1;
+                error!("Connection {id} failed: {e}");
             }
             Err(e) => {
-                errors += 1;
-                error!("Connection {id} task panicked: {e}")
+                failed += 1;
+                error!("Connection {id} task panicked: {e}");
             }
         }
     }
 
-    let mut contents = format!(
-        "{:<8}{:>10}{:>12}{:>10}{:>10}{:>10}{:>10}\n",
-        "op", "count", "ops/s", "p50 µs", "p99 µs", "p99.9 µs", "max µs",
-    );
+    // Only the time AFTER the warmup counts, matching what the histograms contain.
+    let secs = Instant::now()
+        .saturating_duration_since(measure_from)
+        .as_secs_f64();
 
-    store_benchmarks(start, total, config.benchmark_path.clone(), &mut contents).await;
+    let rows = build_rows(&total, secs);
+
+    if let Err(e) = append_csv(&config, &rows, secs, failed) {
+        error!(
+            "Could not write benchmark results to {}: {e}",
+            config.benchmark_path
+        );
+    }
 
     info!(
-        "Finished: {} request(s) sent across {} connection(s) in {:.2?} | {} request(s) with error",
-        total_sent,
+        "Finished: {measured} measured + {warmup_reqs} warmup request(s) across {} connection(s) \
+         | measured window {secs:.2}s | {failed} failed connection(s)",
         config.connections,
-        start.elapsed(),
-        errors,
     );
 }
 
@@ -132,6 +144,7 @@ async fn run_connection(
     id: usize,
     config: Arc<Config>,
     weighted: Arc<WeightedCommands>,
+    measure_from: Instant,
     deadline: Option<Instant>,
 ) -> Result<ConnectionStats, std::io::Error> {
     let stream = TcpStream::connect(format!("{}:{}", config.ip, config.port)).await?;
@@ -141,21 +154,15 @@ async fn run_connection(
     let mut rng = SimpleRng::seeded(id as u64);
     let mut stats = ConnectionStats::new();
 
-    let warmup_end = Instant::now() + config.warmup;
-
     loop {
-        //choose between requests or duration mode
-        match config.run_mode {
-            RunMode::Requests(target) => {
-                if stats.requests_sent >= target {
-                    break;
-                }
-            }
+        let done = match config.run_mode {
+            RunMode::Requests(target) => stats.measured >= target,
             RunMode::Duration(_) => {
-                if Instant::now() >= deadline.expect("duration run mode always has a deadline") {
-                    break;
-                }
+                Instant::now() >= deadline.expect("duration run mode always has a deadline")
             }
+        };
+        if done {
+            break;
         }
 
         let command = weighted.pick(&mut rng);
@@ -166,29 +173,31 @@ async fn run_connection(
             CommandKind::Set => format!("SET key{key} value{key}\n"),
             CommandKind::Delete => format!("DELETE key{key}\n"),
         };
-        // Write directly — no channel needed
+
         let t0 = Instant::now();
-
         wr.write_all(raw_command.as_bytes()).await?;
-        wr.flush().await?;
+        let reply = lines.next().await;
+        let elapsed = t0.elapsed(); // taken before any logging, so logging is not measured
 
-        // Read the response
-        match lines.next().await {
-            Some(Ok(line)) => debug!("Received: {}", line),
+        match reply {
+            Some(Ok(line)) => debug!("Received: {line}"),
             Some(Err(e)) => {
-                error!("Connection {id} error: {}", e);
+                error!("Connection {id} error: {e}");
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
             }
-            None => break,
-        };
-
-        if config.warmup > Duration::from_secs(0) && t0 >= warmup_end {
-            // NEW: skip warmup samples
-            let us = t0.elapsed().as_micros().max(1) as u64;
-            stats.latency[command as usize].saturating_record(us);
+            None => {
+                warn!("Connection {id}: server closed the connection");
+                break;
+            }
         }
 
-        stats.requests_sent += 1;
+        if t0 >= measure_from {
+            let us = elapsed.as_micros().max(1) as u64;
+            stats.latency[command as usize].saturating_record(us);
+            stats.measured += 1;
+        } else {
+            stats.warmup += 1;
+        }
     }
 
     Ok(stats)
@@ -233,4 +242,100 @@ pub async fn store_benchmarks(
     }
 
     file.write_all(contents.as_bytes()).await.unwrap()
+}
+
+fn make_row(op: &'static str, h: &Histogram<u64>, secs: f64) -> Row {
+    Row {
+        op,
+        count: h.len(),
+        ops_s: if secs > 0.0 {
+            h.len() as f64 / secs
+        } else {
+            0.0
+        },
+        p50: h.value_at_quantile(0.50),
+        p99: h.value_at_quantile(0.99),
+        p999: h.value_at_quantile(0.999),
+        max: h.max(),
+    }
+}
+
+// One row per operation that was used, plus an "ALL" row with every request combined.
+fn build_rows(total: &[Histogram<u64>; 3], secs: f64) -> Vec<Row> {
+    let mut all = new_hist();
+    let mut rows = Vec::new();
+
+    for (name, h) in OP_NAMES.iter().zip(total) {
+        if h.is_empty() {
+            continue;
+        }
+        all.add(h).unwrap();
+        rows.push(make_row(name, h, secs));
+    }
+    if !all.is_empty() {
+        rows.push(make_row("ALL", &all, secs));
+    }
+    rows
+}
+fn append_csv(config: &Config, rows: &[Row], secs: f64, failed: usize) -> std::io::Result<()> {
+    let path = &config.benchmark_path;
+    let needs_header = std::fs::metadata(path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true);
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mode = mode_label(config);
+    let build = build_label();
+
+    let mut out = String::new();
+    if needs_header {
+        out.push_str(CSV_HEADER);
+        out.push('\n');
+    }
+    for r in rows {
+        out.push_str(&format!(
+            "{timestamp},{build}, {},{mode},{},\"{}\",{},{},{:.1},{},{},{},{},{secs:.3},{failed}\n",
+            config.connections,
+            config.warmup.as_secs_f64(),
+            config.command_mix,
+            r.op,
+            r.count,
+            r.ops_s,
+            r.p50,
+            r.p99,
+            r.p999,
+            r.max
+        ));
+    }
+
+    // One write per run, so rows from the same run stay together.
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(out.as_bytes())
+}
+
+fn mode_label(config: &Config) -> String {
+    match config.run_mode {
+        RunMode::Requests(n) => format!("requests={n}"),
+        RunMode::Duration(d) => format!("duration={}s", d.as_secs_f64()),
+    }
+}
+
+fn build_label() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+struct Row {
+    op: &'static str,
+    count: u64,
+    ops_s: f64,
+    p50: u64,
+    p99: u64,
+    p999: u64,
+    max: u64,
 }

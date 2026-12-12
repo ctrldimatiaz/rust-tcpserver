@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use kv_protocol::{MAX_MESSAGE_SIZE, parse_command};
-use log::{error, info};
+use log::{debug, error};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
@@ -59,7 +59,7 @@ impl ConnectionHandler {
         loop {
             let line = match lines.next().await {
                 Some(Ok(line)) => {
-                    info!("Received {}", line);
+                    debug!("Received {}", line);
                     line
                 }
                 Some(Err(e)) => {

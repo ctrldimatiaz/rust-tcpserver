@@ -18,6 +18,7 @@ pub struct Config {
     pub commands: Vec<(CommandKind, u32)>,
     pub warmup: Duration,
     pub benchmark_path: String,
+    pub command_mix: String,
 }
 
 impl Config {
@@ -84,6 +85,7 @@ impl Config {
             commands,
             warmup,
             benchmark_path,
+            command_mix,
         }
     }
 }
